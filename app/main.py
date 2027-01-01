@@ -1,53 +1,32 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from typing import Any
 
-import httpx
 from fastapi import FastAPI, HTTPException, Query
 
-APP_NAME = "FORZA AI Crypto Research"
-BINANCE_BASE_URL = os.getenv(
-    "BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com"
-).rstrip("/")
-REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "10"))
+from app.data_quality import parse_binance_kline, validate_candle_sequence
+from app.providers.binance import BinanceUsdMClient, MarketDataError
+from app.storage import configure_database, database_configured, upsert_candles
 
+APP_NAME = "FORZA AI Crypto Research"
 app = FastAPI(
     title=APP_NAME,
-    version="0.1.0",
-    description=(
-        "Read-only cryptocurrency market-data foundation. "
-        "Paper research only; no live trading functionality."
-    ),
+    version="0.2.0",
+    description="Read-only crypto market data and validated research foundation. Paper mode only.",
 )
+client = BinanceUsdMClient()
 
 
-async def binance_get(path: str, params: dict[str, Any] | None = None) -> Any:
-    """Fetch public Binance USDⓈ-M futures market data."""
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-            response = await client.get(f"{BINANCE_BASE_URL}{path}", params=params)
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Market-data provider returned HTTP {exc.response.status_code}",
-        ) from exc
-    except (httpx.RequestError, ValueError) as exc:
-        raise HTTPException(
-            status_code=502, detail="Market-data provider unavailable or invalid response"
-        ) from exc
+@app.on_event("startup")
+def startup() -> None:
+    configure_database()
 
 
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {
-        "service": APP_NAME,
-        "status": "online",
-        "mode": "read-only",
-        "docs": "/docs",
-    }
+    return {"service": APP_NAME, "status": "online", "mode": "read-only", "docs": "/docs"}
 
 
 @app.get("/health")
@@ -58,73 +37,81 @@ async def health() -> dict[str, str]:
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
     return {
-        "project": "FORZA AI",
-        "version": "0.1.0",
-        "mode": "paper-research-only",
-        "live_trading_enabled": False,
+        "project": "FORZA AI", "version": "0.2.0", "mode": "paper-research-only",
+        "live_trading_enabled": False, "database_configured": database_configured(),
         "market_data_provider": "Binance USDⓈ-M public API",
-        "implemented": ["health", "contract universe", "historical candles"],
-        "not_yet_implemented": [
-            "database persistence",
-            "six strategy engines",
-            "signal fusion",
-            "paper execution",
-            "performance analytics",
-        ],
+        "implemented": ["health", "contract universe", "validated closed candles",
+                        "data-quality checks", "optional PostgreSQL candle persistence"],
+        "not_yet_implemented": ["six strategy engines", "signal fusion",
+                                "paper execution", "performance analytics"],
     }
 
 
 @app.get("/api/market/universe")
-async def market_universe() -> dict[str, Any]:
-    """Return active USDT perpetual contracts from exchange metadata."""
-    data = await binance_get("/fapi/v1/exchangeInfo")
-    symbols = [
-        {
-            "symbol": item.get("symbol"),
-            "base_asset": item.get("baseAsset"),
-            "quote_asset": item.get("quoteAsset"),
-            "status": item.get("status"),
-            "contract_type": item.get("contractType"),
-        }
-        for item in data.get("symbols", [])
-        if item.get("quoteAsset") == "USDT"
-        and item.get("contractType") == "PERPETUAL"
-        and item.get("status") == "TRADING"
-    ]
-    return {"count": len(symbols), "symbols": symbols}
+async def market_universe(
+    min_quote_volume: float = Query(20_000_000, ge=0),
+    max_spread_bps: float = Query(10, gt=0, le=500),
+) -> dict[str, Any]:
+    try:
+        info = await client.exchange_info()
+        tickers = await client.ticker_24h()
+        ticker_by_symbol = {x.get("symbol"): x for x in tickers}
+        symbols = []
+        excluded = []
+        for item in info.get("symbols", []):
+            if not (item.get("quoteAsset") == "USDT" and
+                    item.get("contractType") == "PERPETUAL" and
+                    item.get("status") == "TRADING"):
+                continue
+            symbol = item.get("symbol")
+            ticker = ticker_by_symbol.get(symbol, {})
+            try:
+                quote_volume = float(ticker.get("quoteVolume", 0))
+                bid, ask = float(ticker.get("bidPrice", 0)), float(ticker.get("askPrice", 0))
+                mid = (bid + ask) / 2 if bid > 0 and ask > 0 else 0
+                spread_bps = ((ask - bid) / mid * 10000) if mid else None
+            except (TypeError, ValueError, ZeroDivisionError):
+                quote_volume, spread_bps = 0, None
+            reason = None
+            if quote_volume < min_quote_volume:
+                reason = "quote_volume_below_threshold"
+            elif spread_bps is None or spread_bps > max_spread_bps:
+                reason = "spread_unavailable_or_too_wide"
+            record = {"symbol": symbol, "base_asset": item.get("baseAsset"),
+                      "quote_volume_24h": quote_volume, "spread_bps": spread_bps,
+                      "status": item.get("status"), "contract_type": item.get("contractType"),
+                      "eligible": reason is None, "exclusion_reason": reason}
+            (symbols if reason is None else excluded).append(record)
+        symbols.sort(key=lambda x: x["quote_volume_24h"], reverse=True)
+        return {"count": len(symbols), "excluded_count": len(excluded),
+                "filters": {"min_quote_volume": min_quote_volume, "max_spread_bps": max_spread_bps},
+                "symbols": symbols, "excluded_sample": excluded[:100]}
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/market/klines")
 async def market_klines(
     symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
     interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
-    limit: int = Query(100, ge=1, le=1000),
+    limit: int = Query(300, ge=1, le=1000),
+    persist: bool = Query(True),
 ) -> dict[str, Any]:
-    """Return raw OHLCV candles. Consumers must exclude the still-open candle."""
-    data = await binance_get(
-        "/fapi/v1/klines",
-        {"symbol": symbol, "interval": interval, "limit": limit},
-    )
-    candles = [
-        {
-            "open_time": row[0],
-            "open": row[1],
-            "high": row[2],
-            "low": row[3],
-            "close": row[4],
-            "volume": row[5],
-            "close_time": row[6],
-            "quote_volume": row[7],
-            "trade_count": row[8],
-            "taker_buy_base_volume": row[9],
-            "taker_buy_quote_volume": row[10],
+    try:
+        raw = await client.klines(symbol, interval, limit)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        candles = [parse_binance_kline(row, symbol, interval, now_ms) for row in raw]
+        issues = validate_candle_sequence(candles)
+        closed = [c for c in candles if c.is_closed]
+        inserted = upsert_candles(closed) if persist else 0
+        return {
+            "symbol": symbol, "interval": interval, "count": len(candles),
+            "closed_count": len(closed), "open_candle_excluded_from_research": len(candles) - len(closed),
+            "data_quality": {"valid": not issues, "issues": issues},
+            "persistence": {"enabled": persist and database_configured(), "inserted": inserted},
+            "candles": [c.as_dict() for c in candles],
         }
-        for row in data
-    ]
-    return {
-        "symbol": symbol,
-        "interval": interval,
-        "count": len(candles),
-        "note": "Raw provider candles; exclude any candle whose close time has not passed.",
-        "candles": candles,
-    }
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=f"Invalid market data: {exc}") from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

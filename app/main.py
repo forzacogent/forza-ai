@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import os
+import secrets
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import Response
 
 from app.data_quality import parse_binance_kline, validate_candle_sequence
 from app.providers.binance import BinanceUsdMClient, MarketDataError
@@ -17,6 +21,35 @@ app = FastAPI(
     description="Read-only crypto market data and validated research foundation. Paper mode only.",
 )
 client = BinanceUsdMClient()
+
+
+@app.middleware("http")
+async def private_access_gate(request: Request, call_next):
+    # Render health checks remain public; all application and documentation routes
+    # require HTTP Basic credentials configured as Render environment variables.
+    if request.url.path == "/health":
+        return await call_next(request)
+    expected_user = os.getenv("FORZA_ACCESS_USERNAME", "")
+    expected_password = os.getenv("FORZA_ACCESS_PASSWORD", "")
+    if not expected_user or not expected_password:
+        return Response("Service access is not configured", status_code=503)
+    header = request.headers.get("Authorization", "")
+    try:
+        scheme, encoded = header.split(" ", 1)
+        if scheme.lower() != "basic":
+            raise ValueError("unsupported auth scheme")
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+        username, password = decoded.split(":", 1)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        username, password = "", ""
+    valid = secrets.compare_digest(username, expected_user) and secrets.compare_digest(password, expected_password)
+    if not valid:
+        return Response(
+            "Authentication required",
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="FORZA AI Crypto"'},
+        )
+    return await call_next(request)
 
 
 @app.on_event("startup")

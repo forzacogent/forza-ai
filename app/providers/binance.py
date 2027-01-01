@@ -21,9 +21,10 @@ class BinanceUsdMClient:
                 response.raise_for_status()
                 return response.json()
         except httpx.HTTPStatusError as exc:
-            raise MarketDataError(f"Binance returned HTTP {exc.response.status_code}") from exc
+            body = exc.response.text[:240].replace("\\n", " ")
+            raise MarketDataError(f"Binance returned HTTP {exc.response.status_code}: {body}") from exc
         except (httpx.RequestError, ValueError) as exc:
-            raise MarketDataError("Binance market data unavailable or invalid") from exc
+            raise MarketDataError(f"Binance market data unavailable ({type(exc).__name__})") from exc
 
     async def exchange_info(self): return await self.get("/fapi/v1/exchangeInfo")
     async def klines(self, symbol: str, interval: str, limit: int = 500):

@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
 from app.data_quality import parse_binance_kline, validate_candle_sequence
-from app.providers.binance import BinanceUsdMClient, MarketDataError
+from app.providers.binance import OKXSwapClient, MarketDataError
 from app.storage import configure_database, database_configured, upsert_candles
 from app.strategy import analyse as analyse_market
 
@@ -22,7 +22,7 @@ app = FastAPI(
     version="0.3.0",
     description="Read-only crypto market data and validated research foundation. Paper mode only.",
 )
-client = BinanceUsdMClient()
+client = OKXSwapClient()
 
 
 @app.middleware("http")
@@ -76,7 +76,7 @@ async def market_health() -> dict[str, Any]:
     try:
         rows = await client.klines("BTCUSDT", "2h", 2)
         if not isinstance(rows, list) or len(rows) < 1:
-            return {"status": "degraded", "provider": "binance_usdm", "error": "Unexpected kline response"}
+            return {"status": "degraded", "provider": "okx_usdt_swap", "error": "Unexpected kline response"}
         return {"status": "healthy", "provider": "binance_usdm", "symbol": "BTCUSDT",
                 "interval": "2h", "candles_received": len(rows)}
     except MarketDataError as exc:
@@ -88,7 +88,7 @@ async def status() -> dict[str, Any]:
     return {
         "project": "FORZA AI", "version": "0.3.0", "mode": "paper-research-only",
         "live_trading_enabled": False, "database_configured": database_configured(),
-        "market_data_provider": "Binance USDⓈ-M public API",
+        "market_data_provider": "OKX public USDT perpetual swaps API",
         "implemented": ["health", "contract universe", "validated closed candles",
                         "data-quality checks", "optional PostgreSQL candle persistence",
                         "six independent research engines", "signal fusion", "independent risk veto"],

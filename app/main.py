@@ -5,10 +5,11 @@ import binascii
 import os
 import secrets
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 
 from app.data_quality import parse_binance_kline, validate_candle_sequence
 from app.providers.binance import BinanceUsdMClient, MarketDataError
@@ -57,9 +58,10 @@ def startup() -> None:
     configure_database()
 
 
-@app.get("/")
-async def root() -> dict[str, str]:
-    return {"service": APP_NAME, "status": "online", "mode": "read-only", "docs": "/docs"}
+@app.get("/", response_class=HTMLResponse)
+async def root() -> HTMLResponse:
+    dashboard = Path(__file__).with_name("dashboard.html")
+    return HTMLResponse(dashboard.read_text(encoding="utf-8"))
 
 
 @app.get("/health")

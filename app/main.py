@@ -29,7 +29,7 @@ client = BinanceUsdMClient()
 async def private_access_gate(request: Request, call_next):
     # Render health checks remain public; all application and documentation routes
     # require HTTP Basic credentials configured as Render environment variables.
-    if request.url.path == "/health":
+    if request.url.path == "/health" or (request.method == "HEAD" and request.url.path == "/"):
         return await call_next(request)
     expected_user = os.getenv("FORZA_ACCESS_USERNAME", "")
     expected_password = os.getenv("FORZA_ACCESS_PASSWORD", "")
@@ -68,6 +68,19 @@ async def root() -> HTMLResponse:
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "healthy"}
+
+
+@app.get("/health/market")
+async def market_health() -> dict[str, Any]:
+    """Unauthenticated, read-only upstream connectivity probe; exposes no credentials or account data."""
+    try:
+        rows = await client.klines("BTCUSDT", "2h", 2)
+        if not isinstance(rows, list) or len(rows) < 1:
+            return {"status": "degraded", "provider": "binance_usdm", "error": "Unexpected kline response"}
+        return {"status": "healthy", "provider": "binance_usdm", "symbol": "BTCUSDT",
+                "interval": "2h", "candles_received": len(rows)}
+    except MarketDataError as exc:
+        return {"status": "degraded", "provider": "binance_usdm", "error": str(exc)}
 
 
 @app.get("/api/status")

@@ -14,11 +14,12 @@ from fastapi.responses import HTMLResponse, Response
 from app.data_quality import parse_binance_kline, validate_candle_sequence
 from app.providers.binance import BinanceUsdMClient, MarketDataError
 from app.storage import configure_database, database_configured, upsert_candles
+from app.strategy import analyse as analyse_market
 
 APP_NAME = "FORZA AI Crypto Research"
 app = FastAPI(
     title=APP_NAME,
-    version="0.2.0",
+    version="0.3.0",
     description="Read-only crypto market data and validated research foundation. Paper mode only.",
 )
 client = BinanceUsdMClient()
@@ -72,13 +73,13 @@ async def health() -> dict[str, str]:
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
     return {
-        "project": "FORZA AI", "version": "0.2.0", "mode": "paper-research-only",
+        "project": "FORZA AI", "version": "0.3.0", "mode": "paper-research-only",
         "live_trading_enabled": False, "database_configured": database_configured(),
         "market_data_provider": "Binance USDⓈ-M public API",
         "implemented": ["health", "contract universe", "validated closed candles",
-                        "data-quality checks", "optional PostgreSQL candle persistence"],
-        "not_yet_implemented": ["six strategy engines", "signal fusion",
-                                "paper execution", "performance analytics"],
+                        "data-quality checks", "optional PostgreSQL candle persistence",
+                        "six independent research engines", "signal fusion", "independent risk veto"],
+        "not_yet_implemented": ["paper execution", "performance analytics", "30-day forward validation"],
     }
 
 
@@ -146,6 +147,34 @@ async def market_klines(
             "persistence": {"enabled": persist and database_configured(), "inserted": inserted},
             "candles": [c.as_dict() for c in candles],
         }
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=f"Invalid market data: {exc}") from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/research/scan")
+async def research_scan(
+    symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
+    interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
+    limit: int = Query(300, ge=60, le=1000),
+) -> dict[str, Any]:
+    """Run six independent research engines on completed candles; never places orders."""
+    try:
+        raw = await client.klines(symbol, interval, limit)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        parsed = [parse_binance_kline(row, symbol, interval, now_ms) for row in raw]
+        issues = validate_candle_sequence(parsed)
+        closed = [c.as_dict() for c in parsed if c.is_closed]
+        if issues:
+            return {"symbol": symbol, "interval": interval, "status": "data_quality_veto",
+                    "issues": issues, "engines": [],
+                    "fusion": {"direction": "WAIT", "reason": "Candle sequence failed validation."}}
+        result = analyse_market(closed, symbol, interval)
+        result["data_quality"] = {"valid": True, "closed_candles": len(closed),
+                                  "open_candles_excluded": len(parsed) - len(closed)}
+        result["execution"] = {"mode": "research_only", "orders_placed": 0}
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=f"Invalid market data: {exc}") from exc
     except MarketDataError as exc:

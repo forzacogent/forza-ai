@@ -20,7 +20,7 @@ class Candle:
     quote_volume: Decimal
     trade_count: int
     is_closed: bool
-    source: str = "binance_usdm"
+    source: str = "okx_usdt_swap"
 
     def as_dict(self) -> dict[str, Any]:
         return {

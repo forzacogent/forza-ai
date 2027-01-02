@@ -209,7 +209,16 @@ async def research_scan(
                                   "latest_closed_candle_close_time": closed[-1]["close_time"] if closed else None,
                                   "open_candles_excluded": len(parsed) - len(closed),
                                   "latest_data_age_seconds": max(0, (now_ms - closed[-1]["close_time"]) // 1000) if closed else None}
-        result["execution"] = {"mode": "research_only", "orders_placed": 0}
+        calculated_at = datetime.now(timezone.utc).isoformat()
+        input_candle_close_time = closed[-1]["close_time"] if closed else None
+        for engine in result.get("engines", []):
+            engine["calculated_at"] = calculated_at
+            engine["input_candle_close_time"] = input_candle_close_time
+        result["execution"] = {
+            "mode": "research_only", "orders_placed": 0,
+            "calculated_at": calculated_at,
+            "input_candle_close_time": input_candle_close_time,
+        }
         return result
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=f"Invalid market data: {exc}") from exc

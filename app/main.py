@@ -128,10 +128,12 @@ async def status() -> dict[str, Any]:
         "project": "FORZA AI", "version": "0.3.0", "mode": "paper-research-only",
         "live_trading_enabled": False, "database_configured": database_configured(),
         "market_data_provider": "OKX public USDT perpetual swaps API",
-        "implemented": ["health", "contract universe", "validated closed candles",
+        "implemented": ["health and market monitoring", "contract universe", "validated closed candles",
                         "data-quality checks", "optional PostgreSQL candle persistence",
-                        "six independent research engines", "signal fusion", "independent risk veto"],
-        "not_yet_implemented": ["forward paper execution", "durable 30-day trial ledger (requires PostgreSQL)", "live trading (intentionally disabled)"],
+                        "six unchanged research engines", "signal fusion and independent risk veto",
+                        "historical walk-forward backtesting with fee/slippage assumptions",
+                        "paper trade schema and performance reporting (database dependent)"],
+        "not_yet_implemented": ["automated forward paper execution", "durable 30-day trial activation (requires persistent PostgreSQL and a continuously running scheduler)", "live trading (intentionally disabled)"],
     }
 
 

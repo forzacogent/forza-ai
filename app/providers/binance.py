@@ -78,15 +78,6 @@ class OKXSwapClient:
             raise MarketDataError(f"Unsupported OKX candle interval: {interval}")
         rows = await self.get("/api/v5/market/candles",
                               {"instId": inst_id, "bar": bar, "limit": str(min(limit, 300))})
-        duration_ms = {"1m":60000,"3m":180000,"5m":300000,"15m":900000,"30m":1800000,
-                       "1h":3600000,"2h":7200000,"4h":14400000,"6h":21600000,
-                       "8h":28800000,"12h":43200000,"1d":86400000}[interval]
-        normalized = []
-        for row in reversed(rows):
-            if len(row) < 9:
-                raise MarketDataError("OKX returned a malformed candle")
-            open_ms = int(row[0])
-            close_ms = open_ms + duration_ms - 1
-            normalized.append([row[0], row[1], row[2], row[3], row[4],
-                               row[6], str(close_ms), row[7], "0", "0", "0"])
-        return normalized
+        # Keep the native OKX response intact. Its final field is the authoritative
+        # candle confirmation flag; do not synthesize Binance-shaped trade counts.
+        return list(reversed(rows))

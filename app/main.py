@@ -4,6 +4,8 @@ import base64
 import binascii
 import os
 import secrets
+import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,8 +14,9 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
 from app.data_quality import parse_okx_kline, validate_candle_sequence
+from app.backtest import run_backtest
 from app.providers.binance import OKXSwapClient, MarketDataError
-from app.storage import configure_database, database_configured, upsert_candles
+from app.storage import configure_database, database_configured, upsert_candles, record_scan, performance_summary, list_paper_trades
 from app.strategy import analyse as analyse_market
 
 APP_NAME = "FORZA AI Crypto Research"
@@ -83,16 +86,54 @@ async def market_health() -> dict[str, Any]:
         return {"status": "degraded", "provider": "okx_usdt_swap", "error": str(exc)}
 
 
+@app.get("/api/monitoring")
+async def monitoring() -> dict[str, Any]:
+    """Read-only operational snapshot for provider freshness and persistence readiness."""
+    started = time.perf_counter()
+    try:
+        raw = await client.klines("BTCUSDT", "2h", 4)
+        ticker = await client.ticker("BTCUSDT")
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        parsed = [parse_okx_kline(row, "BTCUSDT", "2h", now_ms) for row in raw]
+        issues = validate_candle_sequence(parsed)
+        closed = [c for c in parsed if c.is_closed]
+        age = max(0, (now_ms-closed[-1].close_time)//1000) if closed else None
+        data_ok = bool(closed) and not issues and age is not None and age <= 14400
+        return {
+            "status": "healthy" if data_ok else "degraded",
+            "provider": "okx_usdt_swap",
+            "provider_latency_ms": round((time.perf_counter()-started)*1000, 1),
+            "ticker_timestamp": ticker.get("timestamp"),
+            "latest_closed_candle_time": closed[-1].close_time if closed else None,
+            "latest_closed_candle_age_seconds": age,
+            "candle_sequence_valid": not issues,
+            "candle_issues": issues,
+            "database_configured": database_configured(),
+            "paper_ledger_ready": database_configured(),
+            "live_trading_enabled": False,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    except (MarketDataError, ValueError) as exc:
+        return {
+            "status": "degraded", "provider": "okx_usdt_swap",
+            "error": str(exc), "database_configured": database_configured(),
+            "paper_ledger_ready": False, "live_trading_enabled": False,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
     return {
         "project": "FORZA AI", "version": "0.3.0", "mode": "paper-research-only",
         "live_trading_enabled": False, "database_configured": database_configured(),
         "market_data_provider": "OKX public USDT perpetual swaps API",
-        "implemented": ["health", "contract universe", "validated closed candles",
+        "implemented": ["health and market monitoring", "contract universe", "validated closed candles",
                         "data-quality checks", "optional PostgreSQL candle persistence",
-                        "six independent research engines", "signal fusion", "independent risk veto"],
-        "not_yet_implemented": ["paper execution", "performance analytics", "30-day forward validation"],
+                        "six unchanged research engines", "signal fusion and independent risk veto",
+                        "historical walk-forward backtesting with fee/slippage assumptions",
+                        "paper trade schema and performance reporting (database dependent)"],
+        "not_yet_implemented": ["automated forward paper execution", "durable 30-day trial activation (requires persistent PostgreSQL and a continuously running scheduler)", "live trading (intentionally disabled)"],
     }
 
 
@@ -209,9 +250,66 @@ async def research_scan(
                                   "latest_closed_candle_close_time": closed[-1]["close_time"] if closed else None,
                                   "open_candles_excluded": len(parsed) - len(closed),
                                   "latest_data_age_seconds": max(0, (now_ms - closed[-1]["close_time"]) // 1000) if closed else None}
-        result["execution"] = {"mode": "research_only", "orders_placed": 0}
+        calculated_at = datetime.now(timezone.utc).isoformat()
+        input_candle_close_time = closed[-1]["close_time"] if closed else None
+        for engine in result.get("engines", []):
+            engine["calculated_at"] = calculated_at
+            engine["input_candle_close_time"] = input_candle_close_time
+        result["execution"] = {
+            "mode": "research_only", "orders_placed": 0,
+            "calculated_at": calculated_at,
+            "input_candle_close_time": input_candle_close_time,
+        }
+        persisted = record_scan(
+            symbol, interval, input_candle_close_time, result["fusion"]["direction"],
+            int(result["fusion"].get("agreement", 0)), float(result["fusion"].get("confidence", 0)),
+            json.dumps(result["engines"], separators=(",", ":")),
+        ) if database_configured() else False
+        result["persistence"] = {"database_configured": database_configured(), "scan_recorded": persisted}
         return result
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=f"Invalid market data: {exc}") from exc
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/research/backtest")
+async def research_backtest(
+    symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
+    interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
+    limit: int = Query(420, ge=80, le=600),
+    fee_bps_per_side: float = Query(5.0, ge=0, le=100),
+    slippage_bps_per_side: float = Query(2.0, ge=0, le=100),
+    max_hold_candles: int = Query(12, ge=1, le=100),
+) -> dict[str, Any]:
+    """Historical walk-forward evaluation of the unchanged six engines."""
+    try:
+        raw = await client.history_klines(symbol, interval, limit)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        parsed = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
+        issues = validate_candle_sequence(parsed)
+        closed = [c.as_dict() for c in parsed if c.is_closed]
+        if issues:
+            raise HTTPException(status_code=502, detail={"message": "Historical candle validation failed", "issues": issues})
+        if len(closed) < 80:
+            raise HTTPException(status_code=422, detail=f"Only {len(closed)} closed candles available; at least 80 required")
+        return run_backtest(closed, symbol, interval, fee_bps_per_side, slippage_bps_per_side, max_hold_candles)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/paper/performance")
+async def paper_performance(run_id: str | None = Query(None, max_length=40)) -> dict[str, Any]:
+    if not database_configured():
+        raise HTTPException(status_code=503, detail="Durable paper analytics require PostgreSQL. No results are fabricated.")
+    return performance_summary(run_id)
+
+
+@app.get("/api/paper/trades")
+async def paper_trades(run_id: str | None = Query(None, max_length=40),
+                       limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+    if not database_configured():
+        raise HTTPException(status_code=503, detail="Durable paper ledger requires PostgreSQL.")
+    return {"trades": list_paper_trades(run_id, limit)}

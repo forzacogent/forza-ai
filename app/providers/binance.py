@@ -58,7 +58,7 @@ class OKXSwapClient:
                 continue
             base = inst_id.split("-")[0]
             try:
-                quote_volume = float(item.get("volCcyQuote24h", 0))
+                quote_volume = float(item.get("volCcy24h", 0)) * float(item.get("last", 0))
             except (TypeError, ValueError):
                 quote_volume = 0.0
             result.append({"symbol": f"{base}USDT", "quoteVolume": str(quote_volume),

@@ -63,6 +63,7 @@ def run_backtest(
     total_cost_pct = (2.0 * (fee_bps_per_side + slippage_bps_per_side)) / 100.0
     names = [e["engine"] for e in analyse(candles[:80], symbol, interval).get("engines", [])]
     trade_map: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    next_available_index = {name: 60 for name in names}
     for signal_index in range(59, len(candles)-1):
         history = candles[:signal_index+1]
         result = analyse(history, symbol, interval)
@@ -78,7 +79,7 @@ def run_backtest(
         risk_distance = atr * 1.5
         for engine in result.get("engines", []):
             direction = engine.get("direction")
-            if direction not in ("LONG", "SHORT"):
+            if direction not in ("LONG", "SHORT") or signal_index + 1 < next_available_index[engine["engine"]]:
                 continue
             stop = entry-risk_distance if direction == "LONG" else entry+risk_distance
             target = entry+risk_distance*2 if direction == "LONG" else entry-risk_distance*2
@@ -107,6 +108,7 @@ def run_backtest(
                 "estimated_cost_pct": round(total_cost_pct, 4), "net_return_pct": round(net, 4),
                 "hold_candles": exit_index-signal_index,
             })
+            next_available_index[engine["engine"]] = exit_index + 1
 
     engines = []
     for name, trades in trade_map.items():

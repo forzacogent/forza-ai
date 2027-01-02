@@ -23,7 +23,8 @@ Open:
 - `/health`
 - `/api/status`
 - `/api/market/universe`
-- `/api/market/ticker?symbol=BTCUSDT`\n- `/api/market/klines?symbol=BTCUSDT&interval=2h&limit=100`
+- `/api/market/ticker?symbol=BTCUSDT`
+- `/api/market/klines?symbol=BTCUSDT&interval=2h&limit=100`
 - `/docs`
 
 ## Deployment

@@ -4,6 +4,8 @@ import base64
 import binascii
 import os
 import secrets
+import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,8 +14,9 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
 from app.data_quality import parse_okx_kline, validate_candle_sequence
+from app.backtest import run_backtest
 from app.providers.binance import OKXSwapClient, MarketDataError
-from app.storage import configure_database, database_configured, upsert_candles
+from app.storage import configure_database, database_configured, upsert_candles, record_scan, performance_summary, list_paper_trades
 from app.strategy import analyse as analyse_market
 
 APP_NAME = "FORZA AI Crypto Research"
@@ -92,7 +95,7 @@ async def status() -> dict[str, Any]:
         "implemented": ["health", "contract universe", "validated closed candles",
                         "data-quality checks", "optional PostgreSQL candle persistence",
                         "six independent research engines", "signal fusion", "independent risk veto"],
-        "not_yet_implemented": ["paper execution", "performance analytics", "30-day forward validation"],
+        "not_yet_implemented": ["forward paper execution", "durable 30-day trial ledger (requires PostgreSQL)", "live trading (intentionally disabled)"],
     }
 
 
@@ -219,8 +222,56 @@ async def research_scan(
             "calculated_at": calculated_at,
             "input_candle_close_time": input_candle_close_time,
         }
+        persisted = record_scan(
+            symbol, interval, input_candle_close_time, result["fusion"]["direction"],
+            int(result["fusion"].get("agreement", 0)), float(result["fusion"].get("confidence", 0)),
+            json.dumps(result["engines"], separators=(",", ":")),
+        ) if database_configured() else False
+        result["persistence"] = {"database_configured": database_configured(), "scan_recorded": persisted}
         return result
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=f"Invalid market data: {exc}") from exc
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/research/backtest")
+async def research_backtest(
+    symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
+    interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
+    limit: int = Query(420, ge=80, le=600),
+    fee_bps_per_side: float = Query(5.0, ge=0, le=100),
+    slippage_bps_per_side: float = Query(2.0, ge=0, le=100),
+    max_hold_candles: int = Query(12, ge=1, le=100),
+) -> dict[str, Any]:
+    """Historical walk-forward evaluation of the unchanged six engines."""
+    try:
+        raw = await client.history_klines(symbol, interval, limit)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        parsed = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
+        issues = validate_candle_sequence(parsed)
+        closed = [c.as_dict() for c in parsed if c.is_closed]
+        if issues:
+            raise HTTPException(status_code=502, detail={"message": "Historical candle validation failed", "issues": issues})
+        if len(closed) < 80:
+            raise HTTPException(status_code=422, detail=f"Only {len(closed)} closed candles available; at least 80 required")
+        return run_backtest(closed, symbol, interval, fee_bps_per_side, slippage_bps_per_side, max_hold_candles)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/paper/performance")
+async def paper_performance(run_id: str | None = Query(None, max_length=40)) -> dict[str, Any]:
+    if not database_configured():
+        raise HTTPException(status_code=503, detail="Durable paper analytics require PostgreSQL. No results are fabricated.")
+    return performance_summary(run_id)
+
+
+@app.get("/api/paper/trades")
+async def paper_trades(run_id: str | None = Query(None, max_length=40),
+                       limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+    if not database_configured():
+        raise HTTPException(status_code=503, detail="Durable paper ledger requires PostgreSQL.")
+    return {"trades": list_paper_trades(run_id, limit)}

@@ -67,7 +67,7 @@ def run_backtest(
     for signal_index in range(59, len(candles)-1):
         history = candles[:signal_index+1]
         result = analyse(history, symbol, interval)
-        if result.get("status") != "ready":
+        if result.get("status") != "ready" or result.get("fusion", {}).get("direction") not in ("LONG", "SHORT"):
             continue
         atr = _atr(history)
         if atr <= 0 or not isfinite(atr):
@@ -79,7 +79,7 @@ def run_backtest(
         risk_distance = atr * 1.5
         for engine in result.get("engines", []):
             direction = engine.get("direction")
-            if direction not in ("LONG", "SHORT") or signal_index + 1 < next_available_index[engine["engine"]]:
+            if direction != result["fusion"]["direction"] or signal_index + 1 < next_available_index[engine["engine"]]:
                 continue
             stop = entry-risk_distance if direction == "LONG" else entry+risk_distance
             target = entry+risk_distance*2 if direction == "LONG" else entry-risk_distance*2

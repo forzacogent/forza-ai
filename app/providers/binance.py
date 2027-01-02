@@ -103,3 +103,31 @@ class OKXSwapClient:
         # Keep the native OKX response intact. Its final field is the authoritative
         # candle confirmation flag; do not synthesize Binance-shaped trade counts.
         return list(reversed(rows))
+
+    async def history_klines(self, symbol: str, interval: str, limit: int = 420):
+        """Fetch up to 600 recent candles using OKX's older-page cursor."""
+        if limit < 1 or limit > 600:
+            raise MarketDataError("Historical candle limit must be between 1 and 600")
+        if limit <= 300:
+            return await self.klines(symbol, interval, limit)
+        if not symbol.endswith("USDT"):
+            raise MarketDataError("Only USDT-settled perpetual symbols are supported")
+        base = symbol[:-4]
+        inst_id = f"{base}-USDT-SWAP"
+        bars = {"1m":"1m", "3m":"3m", "5m":"5m", "15m":"15m", "30m":"30m",
+                "1h":"1H", "2h":"2H", "4h":"4H", "6h":"6H", "8h":"8H",
+                "12h":"12H", "1d":"1D"}
+        bar = bars.get(interval)
+        if not bar:
+            raise MarketDataError(f"Unsupported OKX candle interval: {interval}")
+        newest_page = await self.get("/api/v5/market/candles",
+                                     {"instId": inst_id, "bar": bar, "limit": "300"})
+        newest = list(reversed(newest_page))
+        if not newest:
+            return []
+        older_page = await self.get("/api/v5/market/candles",
+                                    {"instId": inst_id, "bar": bar, "limit": str(limit-300),
+                                     "after": str(newest[0][0])})
+        combined = list(reversed(older_page)) + newest
+        unique = {str(row[0]): row for row in combined}
+        return [unique[key] for key in sorted(unique, key=int)][-limit:]

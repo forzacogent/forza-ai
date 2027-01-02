@@ -139,11 +139,21 @@ async def market_universe(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@app.get("/api/market/ticker")
+async def market_ticker(
+    symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
+) -> dict[str, Any]:
+    try:
+        return await client.ticker(symbol)
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @app.get("/api/market/klines")
 async def market_klines(
     symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
     interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
-    limit: int = Query(300, ge=1, le=1000),
+    limit: int = Query(300, ge=1, le=300),
     persist: bool = Query(True),
 ) -> dict[str, Any]:
     try:
@@ -170,7 +180,7 @@ async def market_klines(
 async def research_scan(
     symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
     interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
-    limit: int = Query(300, ge=60, le=1000),
+    limit: int = Query(300, ge=60, le=300),
 ) -> dict[str, Any]:
     """Run six independent research engines on completed candles; never places orders."""
     try:

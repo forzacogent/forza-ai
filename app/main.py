@@ -86,6 +86,42 @@ async def market_health() -> dict[str, Any]:
         return {"status": "degraded", "provider": "okx_usdt_swap", "error": str(exc)}
 
 
+@app.get("/api/monitoring")
+async def monitoring() -> dict[str, Any]:
+    """Read-only operational snapshot for provider freshness and persistence readiness."""
+    started = time.perf_counter()
+    try:
+        raw = await client.klines("BTCUSDT", "2h", 4)
+        ticker = await client.ticker("BTCUSDT")
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        parsed = [parse_okx_kline(row, "BTCUSDT", "2h", now_ms) for row in raw]
+        issues = validate_candle_sequence(parsed)
+        closed = [c for c in parsed if c.is_closed]
+        age = max(0, (now_ms-closed[-1].close_time)//1000) if closed else None
+        data_ok = bool(closed) and not issues and age is not None and age <= 14400
+        return {
+            "status": "healthy" if data_ok else "degraded",
+            "provider": "okx_usdt_swap",
+            "provider_latency_ms": round((time.perf_counter()-started)*1000, 1),
+            "ticker_timestamp": ticker.get("timestamp"),
+            "latest_closed_candle_time": closed[-1].close_time if closed else None,
+            "latest_closed_candle_age_seconds": age,
+            "candle_sequence_valid": not issues,
+            "candle_issues": issues,
+            "database_configured": database_configured(),
+            "paper_ledger_ready": database_configured(),
+            "live_trading_enabled": False,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    except (MarketDataError, ValueError) as exc:
+        return {
+            "status": "degraded", "provider": "okx_usdt_swap",
+            "error": str(exc), "database_configured": database_configured(),
+            "paper_ledger_ready": False, "live_trading_enabled": False,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
     return {

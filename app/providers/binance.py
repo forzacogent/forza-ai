@@ -65,6 +65,28 @@ class OKXSwapClient:
                            "bidPrice": item.get("bidPx", "0"), "askPrice": item.get("askPx", "0")})
         return result
 
+    async def ticker(self, symbol: str):
+        if not symbol.endswith("USDT"):
+            raise MarketDataError("Only USDT-settled perpetual symbols are supported")
+        base = symbol[:-4]
+        inst_id = f"{base}-USDT-SWAP"
+        rows = await self.get("/api/v5/market/ticker", {"instId": inst_id})
+        if not rows:
+            raise MarketDataError(f"No live ticker returned for {symbol}")
+        item = rows[0]
+        try:
+            last = float(item["last"])
+            open_24h = float(item["open24h"])
+            bid = float(item.get("bidPx") or 0)
+            ask = float(item.get("askPx") or 0)
+            change_24h_pct = ((last / open_24h) - 1) * 100 if open_24h > 0 else None
+        except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            raise MarketDataError(f"Invalid live ticker fields for {symbol}") from exc
+        return {"symbol": symbol, "last": last, "open_24h": open_24h,
+                "change_24h_pct": change_24h_pct, "high_24h": item.get("high24h"),
+                "low_24h": item.get("low24h"), "bid": bid, "ask": ask,
+                "timestamp": int(item.get("ts", 0)), "source": "okx_usdt_swap"}
+
     async def klines(self, symbol: str, interval: str, limit: int = 300):
         if not symbol.endswith("USDT"):
             raise MarketDataError("Only USDT-settled perpetual symbols are supported")

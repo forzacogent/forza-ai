@@ -4,9 +4,9 @@ FORZA AI is a research platform for cryptocurrency market analysis. The initial 
 
 ## Current scope
 
-- Public Binance USDⓈ-M market data only.
+- Public OKX USDT-settled perpetual market data only.
 - Health and service-status endpoints.
-- Read-only endpoints for contract universe and historical candles.
+- Read-only endpoints for contract universe, live tickers, and confirmed historical candles.
 - Explicit paper-only safety boundary.
 - No API keys required for public market-data endpoints.
 
@@ -23,7 +23,7 @@ Open:
 - `/health`
 - `/api/status`
 - `/api/market/universe`
-- `/api/market/klines?symbol=BTCUSDT&interval=2h&limit=100`
+- `/api/market/ticker?symbol=BTCUSDT`\n- `/api/market/klines?symbol=BTCUSDT&interval=2h&limit=100`
 - `/docs`
 
 ## Deployment

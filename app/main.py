@@ -179,10 +179,21 @@ async def research_scan(
         parsed = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
         issues = validate_candle_sequence(parsed)
         closed = [c.as_dict() for c in parsed if c.is_closed]
-        if issues:
+        interval_ms = {"1m":60000,"3m":180000,"5m":300000,"15m":900000,"30m":1800000,
+                       "1h":3600000,"2h":7200000,"4h":14400000,"6h":21600000,
+                       "8h":28800000,"12h":43200000,"1d":86400000}[interval]
+        latest_close = closed[-1]["close_time"] if closed else None
+        stale = latest_close is None or now_ms - latest_close > interval_ms * 2
+        if issues or stale:
+            reasons = list(issues)
+            if stale:
+                reasons.append("stale_or_missing_latest_closed_candle")
             return {"symbol": symbol, "interval": interval, "status": "data_quality_veto",
-                    "issues": issues, "engines": [],
-                    "fusion": {"direction": "WAIT", "reason": "Candle sequence failed validation."}}
+                    "issues": reasons, "engines": [],
+                    "data_quality": {"valid": False, "closed_candles": len(closed),
+                                     "latest_closed_candle_close_time": latest_close,
+                                     "latest_data_age_seconds": max(0, (now_ms - latest_close) // 1000) if latest_close else None},
+                    "fusion": {"direction": "WAIT", "reason": "Candle sequence failed validation or market data is stale."}}
         result = analyse_market(closed, symbol, interval)
         result["data_quality"] = {"valid": True, "closed_candles": len(closed),
                                   "latest_closed_candle_close_time": closed[-1]["close_time"] if closed else None,

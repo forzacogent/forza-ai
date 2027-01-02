@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
-from app.data_quality import parse_binance_kline, validate_candle_sequence
+from app.data_quality import parse_okx_kline, validate_candle_sequence
 from app.providers.binance import OKXSwapClient, MarketDataError
 from app.storage import configure_database, database_configured, upsert_candles
 from app.strategy import analyse as analyse_market
@@ -77,10 +77,10 @@ async def market_health() -> dict[str, Any]:
         rows = await client.klines("BTCUSDT", "2h", 2)
         if not isinstance(rows, list) or len(rows) < 1:
             return {"status": "degraded", "provider": "okx_usdt_swap", "error": "Unexpected kline response"}
-        return {"status": "healthy", "provider": "binance_usdm", "symbol": "BTCUSDT",
+        return {"status": "healthy", "provider": "okx_usdt_swap", "symbol": "BTCUSDT",
                 "interval": "2h", "candles_received": len(rows)}
     except MarketDataError as exc:
-        return {"status": "degraded", "provider": "binance_usdm", "error": str(exc)}
+        return {"status": "degraded", "provider": "okx_usdt_swap", "error": str(exc)}
 
 
 @app.get("/api/status")
@@ -149,7 +149,7 @@ async def market_klines(
     try:
         raw = await client.klines(symbol, interval, limit)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        candles = [parse_binance_kline(row, symbol, interval, now_ms) for row in raw]
+        candles = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
         issues = validate_candle_sequence(candles)
         closed = [c for c in candles if c.is_closed]
         inserted = upsert_candles(closed) if persist else 0
@@ -176,7 +176,7 @@ async def research_scan(
     try:
         raw = await client.klines(symbol, interval, limit)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        parsed = [parse_binance_kline(row, symbol, interval, now_ms) for row in raw]
+        parsed = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
         issues = validate_candle_sequence(parsed)
         closed = [c.as_dict() for c in parsed if c.is_closed]
         if issues:
@@ -185,7 +185,9 @@ async def research_scan(
                     "fusion": {"direction": "WAIT", "reason": "Candle sequence failed validation."}}
         result = analyse_market(closed, symbol, interval)
         result["data_quality"] = {"valid": True, "closed_candles": len(closed),
-                                  "open_candles_excluded": len(parsed) - len(closed)}
+                                  "latest_closed_candle_close_time": closed[-1]["close_time"] if closed else None,
+                                  "open_candles_excluded": len(parsed) - len(closed),
+                                  "latest_data_age_seconds": max(0, (now_ms - closed[-1]["close_time"]) // 1000) if closed else None}
         result["execution"] = {"mode": "research_only", "orders_placed": 0}
         return result
     except ValueError as exc:

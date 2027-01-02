@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
-from app.data_quality import parse_binance_kline, validate_candle_sequence
+from app.data_quality import parse_okx_kline, validate_candle_sequence
 from app.providers.binance import OKXSwapClient, MarketDataError
 from app.storage import configure_database, database_configured, upsert_candles
 from app.strategy import analyse as analyse_market
@@ -77,10 +77,10 @@ async def market_health() -> dict[str, Any]:
         rows = await client.klines("BTCUSDT", "2h", 2)
         if not isinstance(rows, list) or len(rows) < 1:
             return {"status": "degraded", "provider": "okx_usdt_swap", "error": "Unexpected kline response"}
-        return {"status": "healthy", "provider": "binance_usdm", "symbol": "BTCUSDT",
+        return {"status": "healthy", "provider": "okx_usdt_swap", "symbol": "BTCUSDT",
                 "interval": "2h", "candles_received": len(rows)}
     except MarketDataError as exc:
-        return {"status": "degraded", "provider": "binance_usdm", "error": str(exc)}
+        return {"status": "degraded", "provider": "okx_usdt_swap", "error": str(exc)}
 
 
 @app.get("/api/status")
@@ -139,17 +139,27 @@ async def market_universe(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@app.get("/api/market/ticker")
+async def market_ticker(
+    symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
+) -> dict[str, Any]:
+    try:
+        return await client.ticker(symbol)
+    except MarketDataError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @app.get("/api/market/klines")
 async def market_klines(
     symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
     interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
-    limit: int = Query(300, ge=1, le=1000),
+    limit: int = Query(300, ge=1, le=300),
     persist: bool = Query(True),
 ) -> dict[str, Any]:
     try:
         raw = await client.klines(symbol, interval, limit)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        candles = [parse_binance_kline(row, symbol, interval, now_ms) for row in raw]
+        candles = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
         issues = validate_candle_sequence(candles)
         closed = [c for c in candles if c.is_closed]
         inserted = upsert_candles(closed) if persist else 0
@@ -170,22 +180,35 @@ async def market_klines(
 async def research_scan(
     symbol: str = Query("BTCUSDT", min_length=5, max_length=30, pattern=r"^[A-Z0-9]+$"),
     interval: str = Query("2h", pattern=r"^(1m|3m|5m|15m|30m|1h|2h|4h|6h|8h|12h|1d)$"),
-    limit: int = Query(300, ge=60, le=1000),
+    limit: int = Query(300, ge=60, le=300),
 ) -> dict[str, Any]:
     """Run six independent research engines on completed candles; never places orders."""
     try:
         raw = await client.klines(symbol, interval, limit)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        parsed = [parse_binance_kline(row, symbol, interval, now_ms) for row in raw]
+        parsed = [parse_okx_kline(row, symbol, interval, now_ms) for row in raw]
         issues = validate_candle_sequence(parsed)
         closed = [c.as_dict() for c in parsed if c.is_closed]
-        if issues:
+        interval_ms = {"1m":60000,"3m":180000,"5m":300000,"15m":900000,"30m":1800000,
+                       "1h":3600000,"2h":7200000,"4h":14400000,"6h":21600000,
+                       "8h":28800000,"12h":43200000,"1d":86400000}[interval]
+        latest_close = closed[-1]["close_time"] if closed else None
+        stale = latest_close is None or now_ms - latest_close > interval_ms * 2
+        if issues or stale:
+            reasons = list(issues)
+            if stale:
+                reasons.append("stale_or_missing_latest_closed_candle")
             return {"symbol": symbol, "interval": interval, "status": "data_quality_veto",
-                    "issues": issues, "engines": [],
-                    "fusion": {"direction": "WAIT", "reason": "Candle sequence failed validation."}}
+                    "issues": reasons, "engines": [],
+                    "data_quality": {"valid": False, "closed_candles": len(closed),
+                                     "latest_closed_candle_close_time": latest_close,
+                                     "latest_data_age_seconds": max(0, (now_ms - latest_close) // 1000) if latest_close else None},
+                    "fusion": {"direction": "WAIT", "reason": "Candle sequence failed validation or market data is stale."}}
         result = analyse_market(closed, symbol, interval)
         result["data_quality"] = {"valid": True, "closed_candles": len(closed),
-                                  "open_candles_excluded": len(parsed) - len(closed)}
+                                  "latest_closed_candle_close_time": closed[-1]["close_time"] if closed else None,
+                                  "open_candles_excluded": len(parsed) - len(closed),
+                                  "latest_data_age_seconds": max(0, (now_ms - closed[-1]["close_time"]) // 1000) if closed else None}
         result["execution"] = {"mode": "research_only", "orders_placed": 0}
         return result
     except ValueError as exc:

@@ -65,6 +65,28 @@ class OKXSwapClient:
                            "bidPrice": item.get("bidPx", "0"), "askPrice": item.get("askPx", "0")})
         return result
 
+    async def ticker(self, symbol: str):
+        if not symbol.endswith("USDT"):
+            raise MarketDataError("Only USDT-settled perpetual symbols are supported")
+        base = symbol[:-4]
+        inst_id = f"{base}-USDT-SWAP"
+        rows = await self.get("/api/v5/market/ticker", {"instId": inst_id})
+        if not rows:
+            raise MarketDataError(f"No live ticker returned for {symbol}")
+        item = rows[0]
+        try:
+            last = float(item["last"])
+            open_24h = float(item["open24h"])
+            bid = float(item.get("bidPx") or 0)
+            ask = float(item.get("askPx") or 0)
+            change_24h_pct = ((last / open_24h) - 1) * 100 if open_24h > 0 else None
+        except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            raise MarketDataError(f"Invalid live ticker fields for {symbol}") from exc
+        return {"symbol": symbol, "last": last, "open_24h": open_24h,
+                "change_24h_pct": change_24h_pct, "high_24h": item.get("high24h"),
+                "low_24h": item.get("low24h"), "bid": bid, "ask": ask,
+                "timestamp": int(item.get("ts", 0)), "source": "okx_usdt_swap"}
+
     async def klines(self, symbol: str, interval: str, limit: int = 300):
         if not symbol.endswith("USDT"):
             raise MarketDataError("Only USDT-settled perpetual symbols are supported")
@@ -78,15 +100,6 @@ class OKXSwapClient:
             raise MarketDataError(f"Unsupported OKX candle interval: {interval}")
         rows = await self.get("/api/v5/market/candles",
                               {"instId": inst_id, "bar": bar, "limit": str(min(limit, 300))})
-        duration_ms = {"1m":60000,"3m":180000,"5m":300000,"15m":900000,"30m":1800000,
-                       "1h":3600000,"2h":7200000,"4h":14400000,"6h":21600000,
-                       "8h":28800000,"12h":43200000,"1d":86400000}[interval]
-        normalized = []
-        for row in reversed(rows):
-            if len(row) < 9:
-                raise MarketDataError("OKX returned a malformed candle")
-            open_ms = int(row[0])
-            close_ms = open_ms + duration_ms - 1
-            normalized.append([row[0], row[1], row[2], row[3], row[4],
-                               row[6], str(close_ms), row[7], "0", "0", "0"])
-        return normalized
+        # Keep the native OKX response intact. Its final field is the authoritative
+        # candle confirmation flag; do not synthesize Binance-shaped trade counts.
+        return list(reversed(rows))
